@@ -1,34 +1,36 @@
-// NickelWarmth v0 -- OBSERVE-ONLY diagnostic build.
+// NickelWarmth v0.2 -- OBSERVE-ONLY diagnostic build.
 //
 // What this build does (and nothing else):
-//   * installs an app-wide Qt event filter that only WATCHES touch input (it never
-//     consumes or alters an event, and it never changes any device setting);
-//   * for swipes that start in the outer 15% of the screen on the left or right,
-//     it logs where the swipe started/ended and which Nickel widgets were under the
-//     finger (so v1 can be written against facts, not guesses);
-//   * ~15 s after start it does a one-time, READ-ONLY look at the backlight/led
-//     sysfs entries to find out how this exact device exposes the warm-light control.
+//   * installs an app-wide Qt event filter that only WATCHES input (it never consumes
+//     or alters an event, and it never changes any device setting);
+//   * logs edge swipes (start/end, widgets under the finger);
+//   * logs what the top-centre header area of the reader looks like while Nickel's own
+//     brightness swipe is active (widget classes + text), so the native indicator can be
+//     reproduced faithfully;
+//   * for the first 20 minutes after start, logs changes of the front-light values
+//     (sysfs, read-only) and of the light-related keys in Kobo eReader.conf (read-only),
+//     so the exact mapping between Nickel's warmth slider and the hardware is known.
 //
-// Everything is written to /mnt/onboard/.adds/nickelwarmth/log.txt (and to syslog via
-// nh_log). The mod is built on NickelHook, so it has NickelHook's failsafe, and it adds
-// its own boot guard: if Nickel dies 3 times in a row soon after start, the mod
-// disables itself.
-//
-// Layout of the event-filter code follows the same approach as NickelDissolve's
-// gesture.cc (screen coordinates, observe only, ReadingView tracking).
+// Everything goes to /mnt/onboard/.adds/nickelwarmth/log.txt (and syslog via nh_log).
+// Built on NickelHook (failsafe) plus an own boot guard: 3 unstable starts in a row
+// disable the mod.
 
 #include <QApplication>
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDesktopWidget>
 #include <QEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QRect>
+#include <QString>
 #include <QThread>
 #include <QTimerEvent>
 #include <QTouchEvent>
+#include <QVariant>
 #include <QWidget>
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,23 +47,28 @@
 #define NH_VERSION "dev"
 #endif
 
+#define NW_VER "v0.2"
 #define NW_DIR "/mnt/onboard/.adds/nickelwarmth"
 #define NW_LOG NW_DIR "/log.txt"
 #define NW_GUARD NW_DIR "/boot-guard"
 #define NW_SAFETY NW_DIR "/disabled-by-safety"
 #define NW_DISABLE NW_DIR "/disable"
 
-// Edge band that counts as "left edge" / "right edge", in percent of the screen width.
+#define NW_BL "/sys/class/backlight"
+#define NW_CONF "/mnt/onboard/.kobo/Kobo/Kobo eReader.conf"
+
 #define NW_EDGE_PCT 15
-// Boot guard: this many consecutive unstable starts disable the mod.
 #define NW_GUARD_MAX 3
-// A start counts as stable after this many ms of uptime, or this many finished gestures.
 #define NW_STABLE_MS 120000LL
 #define NW_STABLE_GESTURES 5
-// Limits so the log can never grow large.
-#define NW_LOG_MAX_LINES 700
-#define NW_LOG_MAX_BYTES (256 * 1024)
+#define NW_POLL_TICKS 1200          // 1 tick = 1 s; value/conf polling stops after 20 min
+#define NW_PROBE_TICK 15
+#define NW_LOG_MAX_LINES 3000
+#define NW_LOG_MAX_BYTES (512 * 1024)
 #define NW_MAX_GESTURE_REPORTS 80
+#define NW_MAX_SAMPLES 300
+#define NW_MAX_WIDGET_EVENTS 200
+#define NW_WINDOW_MS 4000LL         // after an edge gesture, keep watching the header this long
 
 // ---- small helpers ------------------------------------------------------------------
 
@@ -79,14 +86,14 @@ static void nw_log(const char *fmt, ...) {
         return;
     nw_log_lines++;
 
-    char msg[512];
+    char msg[640];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     msg[sizeof(msg) - 1] = '\0';
 
-    nh_log("%s", msg);
+    nh_log("%.200s", msg);
 
     struct stat st;
     if (stat(NW_LOG, &st) == 0 && st.st_size > NW_LOG_MAX_BYTES)
@@ -121,6 +128,30 @@ static bool nw_exists(const char *p) {
     return access(p, F_OK) == 0;
 }
 
+static bool nw_read_int(const char *path, int *out) {
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    int v = 0;
+    const bool ok = fscanf(f, "%d", &v) == 1;
+    fclose(f);
+    if (ok)
+        *out = v;
+    return ok;
+}
+
+static bool nw_ci_contains(const char *hay, const char *needle) {
+    const size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && hay[i] && tolower((unsigned char)hay[i]) == needle[i])
+            i++;
+        if (i == nl)
+            return true;
+    }
+    return false;
+}
+
 // ---- read-only device probe ---------------------------------------------------------
 
 static void nw_read_attr(const char *dir, const char *attr) {
@@ -141,9 +172,9 @@ static void nw_read_attr(const char *dir, const char *attr) {
 
 // Only these attribute names are ever read; nothing is ever written.
 static const char *const NW_ATTRS[] = {
-    "brightness", "max_brightness", "actual_brightness", "color", "colour",
-    "color_temp", "temperature", "warmth", "mixer", "bl_power", "type", "mode",
-    nullptr,
+    "brightness", "max_brightness", "actual_brightness", "color", "max_color", "op_mode",
+    "percent", "curr", "colour", "color_temp", "temperature", "warmth", "mixer",
+    "bl_power", "type", "mode", nullptr,
 };
 
 static void nw_probe_class(const char *cls) {
@@ -160,104 +191,93 @@ static void nw_probe_class(const char *cls) {
         if (e->d_name[0] == '.')
             continue;
         entries++;
-        char dir[320];
-        snprintf(dir, sizeof(dir), "%s/%s", base, e->d_name);
+        char dir[400];
+        snprintf(dir, sizeof(dir), "%s/%.200s", base, e->d_name);
         nw_log("probe: %s", dir);
-
-        char names[420];
-        names[0] = '\0';
-        DIR *dd = opendir(dir);
-        if (dd) {
-            struct dirent *fe;
-            while ((fe = readdir(dd))) {
-                if (fe->d_name[0] == '.')
-                    continue;
-                if (strlen(names) + strlen(fe->d_name) + 2 < sizeof(names)) {
-                    strcat(names, fe->d_name);
-                    strcat(names, " ");
-                }
-            }
-            closedir(dd);
-        }
-        nw_log("    files: %s", names);
         for (int i = 0; NW_ATTRS[i]; i++)
             nw_read_attr(dir, NW_ATTRS[i]);
     }
     closedir(d);
 }
 
-static int nw_scan_budget = 5000;
-static int nw_scan_hits = 0;
-
-static bool nw_name_interesting_file(const char *n) {
-    return !strcmp(n, "color") || !strcmp(n, "colour") || !strcmp(n, "mixer") ||
-           !strcmp(n, "warmth") || !strcmp(n, "color_temp") || !strcmp(n, "temperature");
-}
-
-static bool nw_name_interesting_dir(const char *n) {
-    return strstr(n, "light") || strstr(n, "lm36") || strstr(n, "aw99") ||
-           strstr(n, "msp430") || strstr(n, "backlight") || strstr(n, "frontlight") ||
-           strstr(n, "ntx");
-}
-
-// Bounded, read-only walk of real directories (symlinks are not followed).
-static void nw_scan(const char *dir, int depth) {
-    if (depth > 6 || nw_scan_budget <= 0)
-        return;
-    DIR *d = opendir(dir);
-    if (!d)
-        return;
-    struct dirent *e;
-    while ((e = readdir(d)) && nw_scan_budget > 0) {
-        if (e->d_name[0] == '.')
-            continue;
-        nw_scan_budget--;
-        char p[512];
-        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        struct stat st;
-        if (lstat(p, &st) != 0)
-            continue;
-        if (S_ISDIR(st.st_mode)) {
-            if (nw_scan_hits < 80 && nw_name_interesting_dir(e->d_name)) {
-                nw_scan_hits++;
-                nw_log("scan: dir %s", p);
-            }
-            nw_scan(p, depth + 1);
-        } else if (S_ISREG(st.st_mode) && nw_name_interesting_file(e->d_name)) {
-            if (nw_scan_hits < 80) {
-                nw_scan_hits++;
-                nw_log("scan: file %s", p);
-                nw_read_attr(dir, e->d_name);
-            }
-        }
-    }
-    closedir(d);
-}
-
 static void nw_probe_all(void) {
     nw_log("=== one-time read-only device probe ===");
-    nw_log("probe: /dev/ntx_io %s", nw_exists("/dev/ntx_io") ? "present" : "absent");
     nw_probe_class("backlight");
-    nw_probe_class("leds");
-    nw_scan("/sys/devices/platform", 0);
     nw_log("=== end of probe ===");
 }
 
-// ---- widget chain under a point -----------------------------------------------------
+// ---- Kobo eReader.conf: light-related keys only (read-only) --------------------------
 
-static void nw_widget_chain(int x, int y, char *out, size_t n) {
+static bool nw_key_interesting(const char *k) {
+    return nw_ci_contains(k, "light") || nw_ci_contains(k, "color") ||
+           nw_ci_contains(k, "bright") || nw_ci_contains(k, "warm") ||
+           nw_ci_contains(k, "comfort") || nw_ci_contains(k, "natural") ||
+           nw_ci_contains(k, "temperature");
+}
+
+static void nw_conf_scan(char *out, size_t n) {
     out[0] = '\0';
-    QWidget *w = QApplication::widgetAt(x, y);
-    for (int depth = 0; w && depth < 8; depth++, w = w->parentWidget()) {
+    FILE *f = fopen(NW_CONF, "r");
+    if (!f)
+        return;
+    char line[512];
+    char section[64] = "";
+    size_t used = 0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+            line[--l] = '\0';
+        if (line[0] == '[') {
+            snprintf(section, sizeof(section), "%s", line);
+            continue;
+        }
+        char *eq = strchr(line, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        if (!nw_key_interesting(line))
+            continue;
+        const int w = snprintf(out + used, n - used, "%s %.80s=%.60s\n", section, line, eq + 1);
+        if (w < 0 || (size_t)w >= n - used)
+            break;
+        used += (size_t)w;
+    }
+    fclose(f);
+}
+
+// ---- widget helpers -----------------------------------------------------------------
+
+static void nw_widget_text(QWidget *w, char *out, size_t n) {
+    out[0] = '\0';
+    if (!w)
+        return;
+    const QVariant v = w->property("text");
+    if (!v.isValid())
+        return;
+    QString s = v.toString();
+    if (s.isEmpty())
+        return;
+    s.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    const QByteArray b = s.left(40).toUtf8();
+    snprintf(out, n, "%s", b.constData());
+}
+
+// "A < B < C" for up to `max` ancestors; also returns the first non-empty text found.
+static void nw_chain_of(QWidget *w, int max, char *out, size_t n, char *text, size_t tn) {
+    out[0] = '\0';
+    text[0] = '\0';
+    for (int depth = 0; w && depth < max; depth++, w = w->parentWidget()) {
         const QMetaObject *mo = w->metaObject();
         const char *cn = mo ? mo->className() : "?";
-        size_t len = strlen(out);
-        size_t need = strlen(cn) + (len ? 3 : 0) + 1;
-        if (len + need >= n)
-            break;
-        if (len)
-            strcat(out, " < ");
-        strcat(out, cn);
+        const size_t len = strlen(out);
+        const size_t need = strlen(cn) + (len ? 3 : 0) + 1;
+        if (len + need < n) {
+            if (len)
+                strcat(out, " < ");
+            strcat(out, cn);
+        }
+        if (!text[0])
+            nw_widget_text(w, text, tn);
     }
     if (!out[0])
         snprintf(out, n, "(no widget)");
@@ -279,14 +299,17 @@ class NwFilter : public QObject {
 public:
     NwFilter()
         : QObject(0), m_reports(0), m_gestures(0), m_probeDone(false), m_stable(false),
-          m_readerOpen(false), m_readerLogs(0), m_tInit(nw_ms()) {
+          m_readerOpen(false), m_readerLogs(0), m_ticks(0), m_samples(0), m_widgetEvents(0),
+          m_tInit(nw_ms()), m_windowUntil(0), m_lastSampleMs(0) {
         memset(m_tr, 0, sizeof(m_tr));
-        startTimer(15000);
+        m_lastValues[0] = '\0';
+        m_lastConf[0] = '\0';
+        m_lastSample[0] = '\0';
+        startTimer(1000);
     }
 
     virtual bool eventFilter(QObject *obj, QEvent *ev) {
         switch (ev->type()) {
-        // Screen (global) coordinates only: widget-local ones jump between nested widgets.
         case QEvent::MouseButtonPress: {
             const QMouseEvent *me = static_cast<QMouseEvent *>(ev);
             press(0, me->globalX(), me->globalY());
@@ -328,6 +351,8 @@ public:
                     nw_log("reader: ReadingView %s", m_readerOpen ? "shown" : "hidden");
                 }
             }
+            if (m_readerOpen && nw_ms() < m_windowUntil && m_widgetEvents < NW_MAX_WIDGET_EVENTS)
+                logWidgetEvent(obj, ev->type() == QEvent::Show);
             break;
         }
         default:
@@ -338,9 +363,10 @@ public:
 
 protected:
     virtual void timerEvent(QTimerEvent *e) {
-        if (!m_probeDone) {
+        m_ticks++;
+        if (m_ticks == NW_PROBE_TICK && !m_probeDone) {
             m_probeDone = true;
-            QRect g = QApplication::desktop()->screenGeometry();
+            const QRect g = QApplication::desktop()->screenGeometry();
             nw_log("screen: %dx%d", g.width(), g.height());
             nw_probe_all();
         }
@@ -349,13 +375,93 @@ protected:
             nw_guard_write(0);
             nw_log("stable start reached; boot guard reset");
         }
-        if (m_probeDone && m_stable)
+        if (m_ticks <= NW_POLL_TICKS) {
+            pollValues();
+            if (m_ticks % 5 == 1)
+                pollConf();
+        }
+        if (m_readerOpen && nw_ms() < m_windowUntil)
+            sampleHeader("tick");
+        if (m_ticks >= NW_POLL_TICKS && m_probeDone && m_stable)
             killTimer(e->timerId());
     }
 
 private:
     int screenWidth() const {
         return QApplication::desktop()->screenGeometry().width();
+    }
+
+    void pollValues() {
+        int color = -1, bright = -1, la = -1, lb = -1, msp = -1;
+        nw_read_int(NW_BL "/lm3630a_led/color", &color);
+        nw_read_int(NW_BL "/lm3630a_led/brightness", &bright);
+        nw_read_int(NW_BL "/lm3630a_leda/brightness", &la);
+        nw_read_int(NW_BL "/lm3630a_ledb/brightness", &lb);
+        nw_read_int(NW_BL "/mxc_msp430.0/actual_brightness", &msp);
+        char line[200];
+        snprintf(line, sizeof(line), "color=%d brightness=%d leda=%d ledb=%d msp_actual=%d",
+                 color, bright, la, lb, msp);
+        if (strcmp(line, m_lastValues) != 0) {
+            snprintf(m_lastValues, sizeof(m_lastValues), "%s", line);
+            nw_log("[+%llds] values: %s", (nw_ms() - m_tInit) / 1000, line);
+        }
+    }
+
+    void pollConf() {
+        char cur[2048];
+        nw_conf_scan(cur, sizeof(cur));
+        if (strcmp(cur, m_lastConf) == 0)
+            return;
+        snprintf(m_lastConf, sizeof(m_lastConf), "%s", cur);
+        nw_log("[+%llds] conf (light-related keys) changed:", (nw_ms() - m_tInit) / 1000);
+        char *p = cur;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            if (nl)
+                *nl = '\0';
+            nw_log("    %s", p);
+            if (!nl)
+                break;
+            p = nl + 1;
+        }
+    }
+
+    // What is at the top centre of the screen (where the chapter info / brightness
+    // indicator lives)? Logged only when it changes.
+    void sampleHeader(const char *why) {
+        if (m_samples >= NW_MAX_SAMPLES)
+            return;
+        const int w = screenWidth();
+        if (w <= 0)
+            return;
+        char all[420];
+        all[0] = '\0';
+        static const int ys[] = {20, 45, 70};
+        for (int i = 0; i < 3; i++) {
+            char chain[120], text[64], part[220];
+            nw_chain_of(QApplication::widgetAt(w / 2, ys[i]), 3, chain, sizeof(chain), text, sizeof(text));
+            snprintf(part, sizeof(part), "%sy%d: %s [text='%s']", i ? " | " : "", ys[i], chain, text);
+            if (strlen(all) + strlen(part) < sizeof(all))
+                strcat(all, part);
+        }
+        if (strcmp(all, m_lastSample) == 0)
+            return;
+        snprintf(m_lastSample, sizeof(m_lastSample), "%s", all);
+        m_samples++;
+        nw_log("[+%llds] header(%s): %s", (nw_ms() - m_tInit) / 1000, why, all);
+    }
+
+    void logWidgetEvent(QObject *obj, bool shown) {
+        QWidget *w = qobject_cast<QWidget *>(obj);
+        if (!w)
+            return;
+        char chain[160], text[64];
+        nw_chain_of(w, 4, chain, sizeof(chain), text, sizeof(text));
+        const QRect g = w->geometry();
+        m_widgetEvents++;
+        nw_log("[+%llds] widget %s: %s%s geom=(%d,%d %dx%d) text='%s'",
+               (nw_ms() - m_tInit) / 1000, shown ? "SHOWN" : "HIDDEN", chain,
+               w->isWindow() ? " (top-level window)" : "", g.x(), g.y(), g.width(), g.height(), text);
     }
 
     void press(int src, int x, int y) {
@@ -370,8 +476,13 @@ private:
         const int w = screenWidth();
         t.edgeL = w > 0 && x < w * NW_EDGE_PCT / 100;
         t.edgeR = w > 0 && x > w * (100 - NW_EDGE_PCT) / 100;
-        if (t.edgeL || t.edgeR)
-            nw_widget_chain(x, y, t.chain, sizeof(t.chain));
+        if (t.edgeL || t.edgeR) {
+            char text[8];
+            nw_chain_of(QApplication::widgetAt(x, y), 8, t.chain, sizeof(t.chain), text, sizeof(text));
+            m_windowUntil = nw_ms() + NW_WINDOW_MS;
+            if (m_readerOpen)
+                sampleHeader(t.edgeL ? "press-left" : "press-right");
+        }
     }
 
     void move(int src, int x, int y) {
@@ -380,6 +491,14 @@ private:
             return;
         t.lx = x;
         t.ly = y;
+        if ((t.edgeL || t.edgeR) && m_readerOpen) {
+            const long long now = nw_ms();
+            m_windowUntil = now + NW_WINDOW_MS;
+            if (now - m_lastSampleMs >= 250) {
+                m_lastSampleMs = now;
+                sampleHeader(t.edgeL ? "move-left" : "move-right");
+            }
+        }
     }
 
     void release(int src, int x, int y) {
@@ -390,16 +509,16 @@ private:
         t.lx = x;
         t.ly = y;
         m_gestures++;
-        if (!(t.edgeL || t.edgeR) || m_reports >= NW_MAX_GESTURE_REPORTS)
+        if (!(t.edgeL || t.edgeR))
+            return;
+        m_windowUntil = nw_ms() + NW_WINDOW_MS;
+        if (m_reports >= NW_MAX_GESTURE_REPORTS)
             return;
         m_reports++;
-        const QWidget *aw = QApplication::activeWindow();
-        const char *awc = (aw && aw->metaObject()) ? aw->metaObject()->className() : "(none)";
-        nw_log("gesture[%s] %s edge: start=(%d,%d) end=(%d,%d) dx=%d dy=%d dur=%lldms screenW=%d reader=%d",
+        nw_log("gesture[%s] %s edge: start=(%d,%d) end=(%d,%d) dx=%d dy=%d dur=%lldms reader=%d",
                src == 0 ? "mouse" : "touch", t.edgeL ? "LEFT" : "RIGHT", t.sx, t.sy, x, y,
-               x - t.sx, y - t.sy, nw_ms() - t.t0, screenWidth(), m_readerOpen ? 1 : 0);
+               x - t.sx, y - t.sy, nw_ms() - t.t0, m_readerOpen ? 1 : 0);
         nw_log("    under finger: %s", t.chain);
-        nw_log("    active window: %s", awc);
     }
 
     NwTrack m_tr[2];
@@ -409,7 +528,15 @@ private:
     bool m_stable;
     bool m_readerOpen;
     int m_readerLogs;
+    int m_ticks;
+    int m_samples;
+    int m_widgetEvents;
     long long m_tInit;
+    long long m_windowUntil;
+    long long m_lastSampleMs;
+    char m_lastValues[200];
+    char m_lastConf[2048];
+    char m_lastSample[420];
 };
 
 } // namespace
@@ -445,7 +572,7 @@ static int nw_init() {
         return 0;
     }
 
-    nw_log("startup: NickelWarmth v0 (observe-only) %s, Qt %s, boot-guard count %d",
+    nw_log("=== NickelWarmth " NW_VER " (observe-only) %s, Qt %s, boot-guard count %d ===",
            NH_VERSION, qVersion(), starts + 1);
     app->installEventFilter(new NwFilter());   // no parent: lives as long as the app
     nw_log("startup: observer installed; it only watches input and never changes any setting");
@@ -472,7 +599,7 @@ static bool nw_uninstall() {
 
 static struct nh_info NickelWarmthInfo = {
     .name            = "NickelWarmth",
-    .desc            = "Observe-only diagnostic for a right-edge warm-light swipe (v0).",
+    .desc            = "Observe-only diagnostic for a right-edge warm-light swipe (v0.2).",
     .uninstall_flag  = NW_DIR "/uninstall-now",   // create this file to uninstall at next boot
     .uninstall_xflag = NW_DIR "/uninstall",       // deleting this file also uninstalls
     .failsafe_delay  = 30,
