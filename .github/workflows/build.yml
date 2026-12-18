@@ -1,0 +1,23 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: NickelWarmth
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Build
+      uses: docker://ghcr.io/pgaskin/nickeltc:1.0
+      with:
+        entrypoint: make
+        args: all koboroot
+    - name: Upload
+      uses: actions/upload-artifact@v5
+      with:
+        name: NickelWarmth-v0
+        path: KoboRoot.tgz
