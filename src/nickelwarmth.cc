@@ -440,6 +440,7 @@ static struct nh_info NickelWarmthInfo = {
     .name            = "NickelWarmth",
     .desc            = "Right-edge vertical swipe adjusts the front-light warmth while reading.",
     .uninstall_flag  = "/mnt/onboard/nickelwarmth_uninstall",   // create this empty file, reboot
+    .uninstall_xflag = NULL,
     .failsafe_delay  = 30,
 };
 
