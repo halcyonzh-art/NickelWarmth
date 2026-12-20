@@ -350,7 +350,8 @@ private:
         if (m_n < 2 || m_n > 64) m_n = 10;
         if (m_tmax <= m_tmin) { m_g.st = NwGesture::Rejected; return; }
 
-        m_g.pct0 = nw_temp_to_pct(p_temperature(g_dummyFrontLight), m_tmin, m_tmax);
+        // Nickel's value is a Kelvin-like number: HIGHER = COOLER. Warmth percentage is its inverse.
+        m_g.pct0 = 100.0 - nw_temp_to_pct(p_temperature(g_dummyFrontLight), m_tmin, m_tmax);
         m_lastIdx = nw_pct_to_idx(m_g.pct0, m_n);
         m_lastShown = -1;
         m_headerSent = false;
@@ -376,7 +377,7 @@ private:
         const int idx = nw_pct_to_idx(m_g.pctAt(y), m_n);
         if (idx != m_lastIdx) {
             m_lastIdx = idx;
-            p_setTemperature(g_dummyFrontLight, nw_idx_to_temp(idx, m_n, m_tmin, m_tmax), true, 0);
+            p_setTemperature(g_dummyFrontLight, nw_idx_to_temp(m_n - idx, m_n, m_tmin, m_tmax), true, 0);
         }
         showHeader(idx * 100 / m_n);
     }
