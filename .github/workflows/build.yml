@@ -19,5 +19,5 @@ jobs:
     - name: Upload
       uses: actions/upload-artifact@v5
       with:
-        name: NickelWarmth-v0
+        name: NickelWarmth-v0.4
         path: KoboRoot.tgz
