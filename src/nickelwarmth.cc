@@ -1,4 +1,4 @@
-// NickelWarmth v0.4 -- right-edge vertical swipe adjusts the front-light warmth
+// NickelWarmth v0.5 -- right-edge vertical swipe adjusts the front-light warmth
 // (colour temperature) while reading, for the Kobo Clara BW (firmware 4.46.x).
 //
 // How it works (all verified by reading libnickel 4.44 offline; NOT yet run on a device):
@@ -13,6 +13,10 @@
 //   * The "Warmth: NN%" text uses Nickel's own header signal (the one that shows
 //     "Brightness: NN%" for the left-edge swipe), and its own timeout() signal to restore the
 //     chapter text afterwards.
+//
+// Second feature (v0.5): holding two fingers still on the book page for 0.7 s toggles dark mode.
+// This uses the same technique as NickelMenu's "dark_mode" action (a temporary Settings object
+// retyped as ReadingSettings, then a show event to the ReadingView to repaint it).
 //
 // Safety design:
 //   * This mod NEVER writes to the user partition (/mnt/onboard) while running: no log file,
@@ -39,6 +43,7 @@
 #include <QPoint>
 #include <QPointer>
 #include <QRect>
+#include <QShowEvent>
 #include <QString>
 #include <QThread>
 #include <QTimerEvent>
@@ -57,7 +62,7 @@
 #define NH_VERSION "dev"
 #endif
 
-#define NW_VER "v0.4"
+#define NW_VER "v0.5"
 
 // ---- tunables -----------------------------------------------------------------------
 
@@ -69,6 +74,8 @@
 #define NW_SUPPRESS_TAIL_MS 700 // keep the menu suppressed this long after the finger lifts
 #define NW_RESTORE_MS     1000  // restore the chapter text this long after the finger lifts
 #define NW_TICK_MS          50
+#define NW_TWO_HOLD_MS    700   // two fingers held still this long toggle dark mode
+#define NW_TWO_SLOP_PX     30   // how far either finger may wander during the hold
 #define NW_WATCHDOG_MS    3000  // an engaged gesture with no input for this long is abandoned
 
 // ---- pure logic (no Qt, unit-tested on the host) -----------------------------------------
@@ -226,12 +233,79 @@ QObject *nw_find_filter() {
     return NULL;
 }
 
+
+// ---- dark mode toggle (same technique as NickelMenu's nickel_setting dark_mode) ---------------
+
+static bool nw_toggle_dark_real() {
+    static bool logged = false;
+    typedef void *(*ctor_t)(void *, void *, bool);
+    typedef void *(*ctor_old_t)(void *, void *);
+    typedef void *(*dtor_t)(void *);
+    typedef void *(*dev_t_)();
+    typedef bool (*get_t)(void *);
+    typedef bool (*set_t)(void *, bool);
+    typedef void *(*mwc_t)();
+    typedef QWidget *(*view_t)(void *);
+
+    ctor_t     c1 = (ctor_t)dlsym(RTLD_DEFAULT, "_ZN8SettingsC2ERK6Deviceb");
+    ctor_old_t c0 = (ctor_old_t)dlsym(RTLD_DEFAULT, "_ZN8SettingsC2ERK6Device");
+    dtor_t     dt = (dtor_t)dlsym(RTLD_DEFAULT, "_ZN8SettingsD2Ev");
+    dev_t_     gd = (dev_t_)dlsym(RTLD_DEFAULT, "_ZN6Device16getCurrentDeviceEv");
+    get_t      gm = (get_t)dlsym(RTLD_DEFAULT, "_ZN15ReadingSettings11getDarkModeEv");
+    set_t      sm = (set_t)dlsym(RTLD_DEFAULT, "_ZN15ReadingSettings11setDarkModeEb");
+    void *vtS  = dlsym(RTLD_DEFAULT, "_ZTV8Settings");
+    void *vtR  = dlsym(RTLD_DEFAULT, "_ZTV15ReadingSettings");
+    mwc_t      mw = (mwc_t)dlsym(RTLD_DEFAULT, "_ZN20MainWindowController14sharedInstanceEv");
+    view_t     cv = (view_t)dlsym(RTLD_DEFAULT, "_ZNK20MainWindowController11currentViewEv");
+    if (!(c1 || c0) || !dt || !gd || !gm || !sm || !vtS || !vtR) {
+        if (!logged) { logged = true; nh_log("dark mode: required libnickel symbols missing; feature off"); }
+        return false;
+    }
+    void *dev = gd();
+    if (!dev) return false;
+
+    static char buf[256] __attribute__((aligned(8)));
+    void **vp = reinterpret_cast<void **>(buf);
+    memset(buf, 0, sizeof buf);
+    if (c1) c1(buf, dev, false); else c0(buf, dev);
+    void *want = (char *)vtS + 8, *rs = (char *)vtR + 8;
+    if (*vp != want) {                       // layout not as expected: do nothing
+        dt(buf);
+        if (!logged) { logged = true; nh_log("dark mode: unexpected Settings layout; feature off"); }
+        return false;
+    }
+    *vp = rs;
+    const bool cur = gm(buf);
+    *vp = rs;
+    sm(buf, !cur);
+    *vp = rs;
+    const bool now = gm(buf);
+    *vp = rs;
+    dt(buf);
+    nh_log("dark mode: %s -> %s", cur ? "on" : "off", now ? "on" : "off");
+
+    // repaint the reader, as NickelMenu does
+    if (mw && cv) {
+        if (void *m = mw()) {
+            QWidget *w = cv(m);
+            if (w && w->objectName() == QLatin1String("ReadingView")) {
+                QShowEvent ev;
+                QApplication::sendEvent(w, &ev);
+            }
+        }
+    }
+    return now != cur;
+}
+
+bool (*p_toggleDark)() = nw_toggle_dark_real;   // replaced by the host simulation
+
 class NwFilter : public QObject {
 public:
     NwFilter()
         : QObject(0), m_sawTouch(false), m_trackId(-1), m_tmin(0), m_tmax(0), m_n(10),
           m_lastIdx(-1), m_lastShown(-1), m_headerSent(false), m_timer(0), m_suppressUntil(0),
-          m_restoreAt(0), m_lastInput(0), m_engages(0), m_notFoundLogged(false) {}
+          m_restoreAt(0), m_lastInput(0), m_engages(0), m_notFoundLogged(false),
+          m_two(0), m_twoStart(0) { m_id[0] = m_id[1] = -1; }
 
     virtual bool eventFilter(QObject *, QEvent *ev) {
         switch (ev->type()) {
@@ -264,6 +338,8 @@ protected:
     virtual void timerEvent(QTimerEvent *e) {
         if (e->timerId() != m_timer) return;
         const long long now = nw_ms();
+        checkTwoHold(now);
+        if (m_two == 1 && now - m_twoStart > NW_WATCHDOG_MS) m_two = 2;
         if (m_g.st == NwGesture::Engaged && now - m_lastInput > NW_WATCHDOG_MS) {
             nh_log("watchdog: gesture abandoned (no touch-end received)");
             release();
@@ -274,7 +350,7 @@ protected:
             restoreHeader();
             m_restoreAt = 0;
         }
-        if (!g_suppress && !m_restoreAt) {
+        if (!g_suppress && !m_restoreAt && m_two != 1) {
             killTimer(m_timer);
             m_timer = 0;
         }
@@ -284,11 +360,16 @@ private:
     void touch(QTouchEvent *te, QEvent::Type type) {
         const QList<QTouchEvent::TouchPoint> &pts = te->touchPoints();
         if (pts.isEmpty()) return;
-        if (pts.size() > 1) {            // multi-touch: never ours
+        if (type != QEvent::TouchBegin && type != QEvent::TouchUpdate) m_two = 0;   // all fingers up
+        if (type == QEvent::TouchBegin && pts.size() == 1) m_two = 0;
+        if (pts.size() > 1) {            // multi-touch: never the warmth gesture
             if (m_g.st == NwGesture::Engaged) release();
             else m_g.reset();
+            if (type != QEvent::TouchUpdate && type != QEvent::TouchBegin) return;
+            twoFingers(pts);
             return;
         }
+        if (m_two == 1) m_two = 2;       // one finger lifted: cancelled
         const QTouchEvent::TouchPoint &p = pts.first();
         const QPoint g = p.screenPos().toPoint();
         if (type == QEvent::TouchBegin) {
@@ -298,6 +379,33 @@ private:
             move(g);
         } else {                          // TouchEnd / TouchCancel
             if (p.id() == m_trackId) release();
+        }
+    }
+
+    void twoFingers(const QList<QTouchEvent::TouchPoint> &pts) {
+        if (pts.size() != 2) { if (m_two == 1) m_two = 2; return; }
+        const QPoint a = pts.at(0).screenPos().toPoint(), b = pts.at(1).screenPos().toPoint();
+        if (m_two == 0) {
+            if (!nw_on_book_page(a) || !nw_on_book_page(b)) { m_two = 2; return; }
+            m_two = 1;
+            m_twoStart = nw_ms();
+            m_id[0] = pts.at(0).id(); m_id[1] = pts.at(1).id();
+            m_p0[0] = a; m_p0[1] = b;
+            ensureTimer();
+            return;
+        }
+        if (m_two == 1) {
+            if (pts.at(0).id() != m_id[0] || pts.at(1).id() != m_id[1] ||
+                (a - m_p0[0]).manhattanLength() > NW_TWO_SLOP_PX ||
+                (b - m_p0[1]).manhattanLength() > NW_TWO_SLOP_PX)
+                m_two = 2;               // moved: a pinch or a swipe, not a hold
+        }
+    }
+
+    void checkTwoHold(long long now) {
+        if (m_two == 1 && now - m_twoStart >= NW_TWO_HOLD_MS) {
+            m_two = 2;                   // fire once per touch sequence
+            p_toggleDark();
         }
     }
 
@@ -406,6 +514,11 @@ private:
     long long  m_suppressUntil, m_restoreAt, m_lastInput;
     int        m_engages;
     bool       m_notFoundLogged;
+    // two-finger hold: 0 = idle, 1 = tracking, 2 = fired or cancelled (wait for all fingers up)
+    int        m_two;
+    long long  m_twoStart;
+    int        m_id[2];
+    QPoint     m_p0[2];
     QPointer<QObject> m_filter;
 };
 
